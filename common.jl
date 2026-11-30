@@ -1,6 +1,19 @@
-# Shared setup for the terrain-based navigation example: terrain map, control
-# inputs, WeightedSampling models and ground-truth simulation.
-# Included by `simulate.jl` and `filter.jl`.
+# Terrain-based navigation of a submarine with a bootstrap particle filter.
+#
+# A submarine knows the terrain map and measures only its altitude above the
+# sea floor. State-space model, with state x_t = (p_t, v_t) (position, velocity):
+#
+#   Initial state   p_1 ~ N(μₚ, Σₚ),   v_1 ~ N(μᵥ, Σᵥ)          (broad: location unknown)
+#   Dynamics        p_{t+1} = p_t + Δt v_t
+#                   v_{t+1} = v_t + Δt u_t + noise,  noise ~ N(0, Σₓ)   (currents)
+#   Observation     y_t = altitude(p_{t+1}) + noise,  noise ~ N(0, σ_y²)
+#
+# In matrix form x_{t+1} = A x_t + B u_t + C with A = [I Δt·I; 0 I],
+# B = [0; Δt·I] and C ~ N(0, blockdiag(0, Σₓ)). The controls u_t are known.
+#
+# This file holds the shared setup: parameters, terrain, controls, the two
+# WeightedSampling models and the ground-truth simulation. It is included by
+# `simulate.jl` (trajectories) and `filter.jl` (particle filter).
 
 using WeightedSampling
 using Random
@@ -15,19 +28,20 @@ mkpath(PLOT_DIR)
 # =============================================================================
 
 const T = 60                      # number of time steps / observations
-const dt = 1.0                    # time step
+const Δt = 1.0                    # time step
 const MAP_X = (0.0, 100.0)        # map extent in km
 const MAP_Y = (0.0, 100.0)
 
-const p0_mean = [15.0, 20.0]      # broad Gaussian prior on initial position
-const p0_std = 10.0
-const v0 = [1.3, 0.1]             # mean initial velocity (km / step); also defines the nominal controls
-const v0_std = 0.3                # broad Gaussian uncertainty on the initial velocity
+const I₂ = [1.0 0.0; 0.0 1.0]
 
-const σ_v = 0.05                  # std of velocity disturbance per step (currents)
+# Initial position and velocity: broad Gaussian priors.
+const μₚ = [15.0, 20.0]           # mean initial position (km)
+const Σₚ = 10.0^2 * I₂
+const μᵥ = [1.3, 0.1]             # mean initial velocity (km / step); also defines the nominal controls
+const Σᵥ = 0.3^2 * I₂
+
+const Σₓ = 0.05^2 * I₂            # velocity disturbance per step (currents); position is undisturbed
 const σ_y = 25.0                  # std of altimeter noise (m)
-
-const I2 = [1.0 0.0; 0.0 1.0]
 
 # =============================================================================
 # Terrain: altitude of the submarine above the sea floor (m)
@@ -62,44 +76,45 @@ end
 # Control inputs: smooth curved transit
 # =============================================================================
 
-# Nominal velocity rotates at a constant turn rate; the controls are the
-# velocity increments (accelerations) realising this turn.
+# Nominal velocity rotates at a constant turn rate; u_t is the velocity
+# increment (acceleration) that realises this turn. Open-loop: it does not
+# react to the noise, which is why the true path drifts away from the nominal one.
 rot(θ) = [cos(θ) -sin(θ); sin(θ) cos(θ)]
-const turn_rate = deg2rad(1.5)
-const u = [(rot(turn_rate * t) - rot(turn_rate * (t - 1))) * v0 / dt for t in 1:T]
-
-# State x = (p, v) evolves as x_{t+1} = A x_t + B u_t + C with
-#   A = [I dt*I; 0 I],  B = [0; dt*I],  C ~ N(0, blockdiag(0, σ_v² I)).
+const turn_rate = deg2rad(1.5)    # per time step
+const u = [(rot(turn_rate * t) - rot(turn_rate * (t - 1))) * μᵥ / Δt for t in 1:T]
 
 # =============================================================================
 # Models
 # =============================================================================
 
+# WeightedSampling syntax used below:
+#   x ~ Dist(...)    sample x from a distribution
+#   x .= expr        deterministic assignment
+#   y => Dist(...)   condition on an observed value y (reweights the particles)
+#   p{t}             a variable indexed by time (stored as column :p_t)
+
 # Forward model without observations: simulates trajectories from the prior.
 @model function submarine_prior(u)
-    p{1} ~ MvNormal(p0_mean, p0_std^2 * I2)
-    v ~ MvNormal(v0, v0_std^2 * I2)
+    p{1} ~ MvNormal(μₚ, Σₚ)
+    v{1} ~ MvNormal(μᵥ, Σᵥ)
     for t in eachindex(u)
-        p{t + 1} .= p{t} + dt * v
-        dv ~ MvNormal([0.0, 0.0], σ_v^2 * I2)
-        v .= v + dt * u[t] + dv
+        p{t + 1} .= p{t} + Δt * v{t}
+        v{t + 1} ~ MvNormal(v{t} + Δt * u[t], Σₓ)
     end
 end
 
 # Bootstrap particle filter: same dynamics, conditioned on altimeter readings.
-# `obs[t]` is the altitude measured at position p{t + 1}.
-@model function submarine_filter(obs, u)
-    p{1} ~ MvNormal(p0_mean, p0_std^2 * I2)
-    v ~ MvNormal(v0, v0_std^2 * I2)
-    for (t, y) in enumerate(obs)
-        p{t + 1} .= p{t} + dt * v
-        dv ~ MvNormal([0.0, 0.0], σ_v^2 * I2)
-        v .= v + dt * u[t] + dv
-        y => Normal(altitude(p{t + 1}), σ_y)
+# `y[t]` is the altitude measured at position p{t + 1}. After the last
+# reading y[k], the column p_{k+1} holds the filtering distribution.
+@model function submarine_filter(y, u)
+    p{1} ~ MvNormal(μₚ, Σₚ)
+    v{1} ~ MvNormal(μᵥ, Σᵥ)
+    for t in eachindex(y)
+        p{t + 1} .= p{t} + Δt * v{t}
+        v{t + 1} ~ MvNormal(v{t} + Δt * u[t], Σₓ)
+        y[t] => Normal(altitude(p{t + 1}), σ_y)
     end
 end
-
-pnames(n) = [Symbol(:p_, i) for i in 1:n]
 
 # =============================================================================
 # Ground truth
@@ -116,26 +131,40 @@ function simulate_trajectories(n; seed=2)
     state = SMCState(n)
     run!(submarine_prior(u), state)
     df = sample(state, n)
-    return [[row[c] for c in pnames(T + 1)] for row in eachrow(df)]
+    position_columns = [Symbol(:p_, t) for t in 1:(T + 1)]
+    return [[row[c] for c in position_columns] for row in eachrow(df)]
 end
 
 in_map(p) = MAP_X[1] <= p[1] <= MAP_X[2] && MAP_Y[1] <= p[2] <= MAP_Y[2]
 
 """
-    ground_truth(; seed)
+    ground_truth(; seed, n)
 
-Simulated trajectories, the index of the one used as ground truth (first one
-staying inside the map), and noisy altimeter readings along it.
+Simulate `n` prior trajectories and use the first one that stays inside the
+map as the true path. Returns all trajectories, the true path and noisy
+altimeter readings along it.
 """
 function ground_truth(; seed=1, n=200)
     trajs = simulate_trajectories(n; seed=seed)
-    idx = findfirst(tr -> all(in_map, tr), trajs)
-    truth = trajs[idx]
+    truth = trajs[findfirst(tr -> all(in_map, tr), trajs)]
     obs = [altitude(truth[t + 1]) + σ_y * randn() for t in 1:T]
-    return trajs, idx, truth, obs
+    return trajs, truth, obs
 end
 
-# Terrain grid for contour plots.
+# =============================================================================
+# Plotting: terrain map
+# =============================================================================
+
 const xs_grid = range(MAP_X..., length=300)
 const ys_grid = range(MAP_Y..., length=300)
 const alt_grid = [altitude([x, y]) for x in xs_grid, y in ys_grid]
+
+# Square map axis with the altitude as filled contours plus faint contour lines.
+function terrain_axis(fig; title)
+    ax = Axis(fig[1, 1]; title, xlabel="p₁ (km)", ylabel="p₂ (km)",
+        aspect=DataAspect(), limits=(MAP_X, MAP_Y))
+    contourf!(ax, xs_grid, ys_grid, alt_grid; levels=20, colormap=:deep)
+    contour!(ax, xs_grid, ys_grid, alt_grid; levels=20, color=(:black, 0.15),
+        linewidth=0.5)
+    return ax
+end
